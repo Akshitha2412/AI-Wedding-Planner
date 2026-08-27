@@ -1,362 +1,67 @@
 import os
+import json
+import threading
+import time
+import asyncio
 
-from contextlib import asynccontextmanager
-from typing import TypedDict, Annotated, List
-
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, FileResponse
-from pydantic import BaseModel
+import streamlit as st
 from dotenv import load_dotenv
 
+from fastmcp import FastMCP
+
 from langchain_openai import ChatOpenAI
+from langchain_community.tools import DuckDuckGoSearchResults
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
 from langgraph.graph import StateGraph, START
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.graph.message import add_messages
 
+from typing import TypedDict, Annotated, List
+
+
+# =========================================================
+# ENVIRONMENT
+# =========================================================
 
 load_dotenv()
 
-OPENAI_API_KEY=os.environ['OPENAI_API_KEY']
+OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
 
 
+# =========================================================
+# STREAMLIT PAGE
+# =========================================================
+
+st.set_page_config(
+    page_title="AI Wedding Planner",
+    page_icon="💍",
+    layout="wide"
+)
 
 
 # =========================================================
 # MCP SERVER
 # =========================================================
 
-SERVER = {
-
-    "wedding_planner": {
-
-        "url": "http://127.0.0.1:8000/mcp",
-
-        "transport": "http",
-
-    }
-}
-
-
-# =========================================================
-# SYSTEM PROMPT
-# =========================================================
-
-SYSTEM_PROMPT = """
-
-You are an AI Wedding Planning Agent.
-
-You have access to the following MCP tools:
-
-1. wedding_requirements(query)
-   -> Extract wedding requirements.
-
-2. venue_search(location, guest_count, budget)
-   -> Search for suitable wedding venues.
-
-3. vendor_search(location, vendor_type)
-   -> Search for wedding vendors.
-
-4. budget_planner(total_budget, guest_count, wedding_style)
-   -> Create a wedding budget.
-
-5. wedding_timeline(wedding_date, wedding_style)
-   -> Create a wedding preparation timeline.
-
-6. final_wedding_plan(
-       query,
-       requirements,
-       venues,
-       vendors,
-       budget_plan,
-       timeline
-   )
-   -> Generate the final wedding plan.
-
-
-FOLLOW THIS ORDER:
-
-STEP 1:
-Call wedding_requirements using the exact user query.
-
-STEP 2:
-Use the requirements returned by step 1.
-
-Call venue_search using:
-
-location
-guest_count
-budget
-
-STEP 3:
-Call vendor_search using the location.
-
-Search for these vendor types:
-
-- Photographer
-- Decorator
-- Makeup Artist
-- Caterer
-- Music / DJ
-
-STEP 4:
-Call budget_planner using:
-
-total budget
-guest count
-wedding style
-
-STEP 5:
-Call wedding_timeline using:
-
-wedding date
-wedding style
-
-STEP 6:
-Call final_wedding_plan.
-
-Pass the exact results returned by the previous tools.
-
-Do not skip steps.
-
-Do not invent tool inputs.
-
-Do not invent vendor information.
-
-Once final_wedding_plan returns,
-present its result as the final answer.
-
-"""
-
-
-# =========================================================
-# LANGGRAPH STATE
-# =========================================================
-
-class AgentState(TypedDict):
-
-    messages: Annotated[
-        List,
-        add_messages
-    ]
-
-
-# =========================================================
-# APPLICATION STATE
-# =========================================================
-
-app_state = {}
-
-
-# =========================================================
-# FASTAPI LIFESPAN
-# =========================================================
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-
-    # Create MCP client
-    client = MultiServerMCPClient(SERVER)
-
-    # Get tools from MCP server
-    tools = await client.get_tools()
-
-    print("MCP tools loaded:")
-    for tool in tools:
-        print("-", tool.name)
-
-
-    # Create LLM
-    llm = ChatOpenAI(
-        model="gpt-4o-mini",
-        temperature=0
-    )
-
-    # Bind MCP tools to LLM
-    llm_tools = llm.bind_tools(tools)
-
-
-    # -----------------------------------------------------
-    # AGENT NODE
-    # -----------------------------------------------------
-
-    def call_node(state: AgentState):
-
-        result = llm_tools.invoke(
-            state["messages"]
-        )
-
-        return {
-            "messages": [result]
-        }
-
-
-    # -----------------------------------------------------
-    # LANGGRAPH
-    # -----------------------------------------------------
-
-    graph = StateGraph(AgentState)
-
-    graph.add_node(
-        "agent",
-        call_node
-    )
-
-    graph.add_node(
-        "tools",
-        ToolNode(tools)
-    )
-
-
-    # START
-    graph.add_edge(
-        START,
-        "agent"
-    )
-
-
-    # Agent decides whether tool is needed
-    graph.add_conditional_edges(
-        "agent",
-        tools_condition
-    )
-
-
-    # Tool result goes back to agent
-    graph.add_edge(
-        "tools",
-        "agent"
-    )
-
-
-    # Compile graph
-    app_state["wedding_agent"] = graph.compile()
-
-
-    yield
-
-
-    # Shutdown
-    app_state.clear()
-
-
-# =========================================================
-# FASTAPI APP
-# =========================================================
-
-app = FastAPI(
-    title="AI Wedding Planner",
-    description="AI Wedding Planner using FastAPI, LangGraph and MCP",
-    lifespan=lifespan
+mcp = FastMCP(
+    name="AI Wedding Planner"
 )
 
 
 # =========================================================
-# REQUEST MODEL
+# LLM
 # =========================================================
 
-class WeddingRequest(BaseModel):
-
-    query: str
-
-
-# =========================================================
-# RESPONSE MODEL
-# =========================================================
-
-class WeddingResponse(BaseModel):
-
-    plan: str
-
-
-@app.get("/")
-async def root():
-
-    return {
-        "message": "AI Wedding Planner API is running"
-    }
-
-# =========================================================
-# API ENDPOINT
-# =========================================================
-
-@app.post(
-    "/plan",
-    response_model=WeddingResponse
+llm = ChatOpenAI(
+    model="gpt-4o-mini",
+    temperature=0
 )
-async def create_wedding_plan(
-    req: WeddingRequest
-):
-
-    wedding_agent = app_state.get(
-        "wedding_agent"
-    )
-
-
-    if wedding_agent is None:
-
-        raise HTTPException(
-            status_code=503,
-            detail="Wedding agent is not initialized"
-        )
-
-
-    messages = [
-
-        (
-            "system",
-            SYSTEM_PROMPT
-        ),
-
-        (
-            "user",
-            req.query
-        )
-    ]
-
-
-    try:
-
-        result = await wedding_agent.ainvoke(
-            {
-                "messages": messages
-            }
-        )
-
-    except Exception as e:
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Wedding agent execution failed: {e}"
-        )
-
-
-    return WeddingResponse(
-        plan=result["messages"][-1].content
-    )
 
 
 # =========================================================
-# FRONTEND
+# SEARCH
 # =========================================================
-import os
-import json
-from dotenv import load_dotenv
-
-from fastmcp import FastMCP
-from langchain_groq import ChatGroq
-from langchain_openai import ChatOpenAI
-from langchain_community.tools import DuckDuckGoSearchResults
-
-load_dotenv()
-
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-
-mcp = FastMCP(name="AI Wedding Planner")
-llm = llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)   # deterministic, cheap, good-quality model
-
-
 
 search = DuckDuckGoSearchResults(
     output_format="list",
@@ -364,9 +69,10 @@ search = DuckDuckGoSearchResults(
 )
 
 
-# ---------------------------------------------------------
-# 1. WEDDING REQUIREMENTS
-# ---------------------------------------------------------
+# =========================================================
+# MCP TOOL 1
+# WEDDING REQUIREMENTS
+# =========================================================
 
 @mcp.tool
 def wedding_requirements(query: str) -> dict:
@@ -377,7 +83,9 @@ def wedding_requirements(query: str) -> dict:
     prompt = f"""
     Extract the wedding requirements from the following user request.
 
-    Return ONLY valid JSON with these fields:
+    Return ONLY valid JSON.
+
+    Fields:
 
     location
     wedding_date
@@ -387,7 +95,8 @@ def wedding_requirements(query: str) -> dict:
     food_preference
     venue_preference
 
-    If something is not provided, use "Not specified".
+    If something is not provided,
+    use "Not specified".
 
     User request:
     {query}
@@ -396,21 +105,29 @@ def wedding_requirements(query: str) -> dict:
     result = llm.invoke(prompt).content.strip()
 
     try:
+
         return json.loads(result)
+
     except Exception:
+
         return {
             "requirements": result
         }
 
 
-# ---------------------------------------------------------
-# 2. VENUE SEARCH
-# ---------------------------------------------------------
+# =========================================================
+# MCP TOOL 2
+# VENUE SEARCH
+# =========================================================
 
 @mcp.tool
-def venue_search(location: str, guest_count: str, budget: str) -> list:
+def venue_search(
+    location: str,
+    guest_count: str,
+    budget: str
+) -> list:
     """
-    Search for wedding venues based on location, guests and budget.
+    Search for wedding venues.
     """
 
     query = f"""
@@ -420,9 +137,11 @@ def venue_search(location: str, guest_count: str, budget: str) -> list:
     """
 
     try:
-        results = search.invoke(query)
-        return results
+
+        return search.invoke(query)
+
     except Exception as e:
+
         return [
             {
                 "error": f"Venue search failed: {str(e)}"
@@ -430,14 +149,18 @@ def venue_search(location: str, guest_count: str, budget: str) -> list:
         ]
 
 
-# ---------------------------------------------------------
-# 3. VENDOR SEARCH
-# ---------------------------------------------------------
+# =========================================================
+# MCP TOOL 3
+# VENDOR SEARCH
+# =========================================================
 
 @mcp.tool
-def vendor_search(location: str, vendor_type: str) -> list:
+def vendor_search(
+    location: str,
+    vendor_type: str
+) -> list:
     """
-    Search for wedding vendors in the selected location.
+    Search for wedding vendors.
     """
 
     query = f"""
@@ -445,9 +168,11 @@ def vendor_search(location: str, vendor_type: str) -> list:
     """
 
     try:
-        results = search.invoke(query)
-        return results
+
+        return search.invoke(query)
+
     except Exception as e:
+
         return [
             {
                 "error": f"Vendor search failed: {str(e)}"
@@ -455,9 +180,10 @@ def vendor_search(location: str, vendor_type: str) -> list:
         ]
 
 
-# ---------------------------------------------------------
-# 4. BUDGET PLANNER
-# ---------------------------------------------------------
+# =========================================================
+# MCP TOOL 4
+# BUDGET PLANNER
+# =========================================================
 
 @mcp.tool
 def budget_planner(
@@ -472,9 +198,14 @@ def budget_planner(
     prompt = f"""
     Create a realistic wedding budget allocation.
 
-    Total Budget: {total_budget}
-    Guest Count: {guest_count}
-    Wedding Style: {wedding_style}
+    Total Budget:
+    {total_budget}
+
+    Guest Count:
+    {guest_count}
+
+    Wedding Style:
+    {wedding_style}
 
     Divide the budget into:
 
@@ -493,27 +224,40 @@ def budget_planner(
 
     Return ONLY valid JSON.
 
-    Include:
-    category
-    estimated_amount
-    percentage
+    Format:
 
-    Make sure the total approximately equals the given budget.
+    {{
+        "budget": [
+            {{
+                "category": "Venue",
+                "estimated_amount": "...",
+                "percentage": "..."
+            }}
+        ],
+        "total": "..."
+    }}
+
+    Make sure the total approximately equals
+    the given budget.
     """
 
     result = llm.invoke(prompt).content.strip()
 
     try:
+
         return json.loads(result)
+
     except Exception:
+
         return {
             "budget_plan": result
         }
 
 
-# ---------------------------------------------------------
-# 5. WEDDING TIMELINE
-# ---------------------------------------------------------
+# =========================================================
+# MCP TOOL 5
+# WEDDING TIMELINE
+# =========================================================
 
 @mcp.tool
 def wedding_timeline(
@@ -521,7 +265,7 @@ def wedding_timeline(
     wedding_style: str
 ) -> list:
     """
-    Generate a wedding planning timeline.
+    Generate a wedding preparation timeline.
     """
 
     prompt = f"""
@@ -533,7 +277,7 @@ def wedding_timeline(
     Wedding Style:
     {wedding_style}
 
-    Include important activities such as:
+    Include:
 
     6 months before
     3 months before
@@ -543,7 +287,7 @@ def wedding_timeline(
     1 week before
     Wedding day
 
-    Return a clear structured list.
+    Return a clear structured timeline.
     """
 
     result = llm.invoke(prompt).content.strip()
@@ -555,9 +299,10 @@ def wedding_timeline(
     ]
 
 
-# ---------------------------------------------------------
-# 6. FINAL WEDDING PLAN
-# ---------------------------------------------------------
+# =========================================================
+# MCP TOOL 6
+# FINAL WEDDING PLAN
+# =========================================================
 
 @mcp.tool
 def final_wedding_plan(
@@ -593,33 +338,28 @@ def final_wedding_plan(
     TIMELINE:
     {json.dumps(timeline, indent=2)}
 
-    Create a detailed wedding plan using exactly this structure:
+    Create a detailed wedding plan using exactly
+    this structure:
 
     **Wedding Overview**
-    Explain the wedding requirements.
 
     **Recommended Venue Options**
-    Provide suitable venue options from the supplied results.
 
     **Vendor Recommendations**
-    Discuss photographers, decorators, makeup artists,
-    catering, music and other vendors.
 
     **Budget Breakdown**
-    Show the budget allocation.
 
     **Wedding Preparation Timeline**
-    Show the important preparation milestones.
 
     **Wedding Day Plan**
-    Give a practical wedding-day schedule.
 
     **Recommendations**
-    Give useful recommendations based only on the supplied
-    information.
 
     IMPORTANT:
-    - Do not invent vendor names, prices or URLs.
+
+    - Do not invent vendor names.
+    - Do not invent prices.
+    - Do not invent URLs.
     - Use only the supplied search results.
     - Clearly mention when information is unavailable.
     """
@@ -627,69 +367,261 @@ def final_wedding_plan(
     return llm.invoke(prompt).content.strip()
 
 
-# ---------------------------------------------------------
-# RUN MCP SERVER
-# ---------------------------------------------------------
+# =========================================================
+# START MCP SERVER IN BACKGROUND
+# =========================================================
 
-if __name__ == "__main__":
-    mcp.run(
-        transport="http",
-        host="127.0.0.1",
-        port=8000)
+@st.cache_resource
+def start_mcp_server():
 
+    def run_server():
 
-import requests
-import streamlit as st
+        mcp.run(
+            transport="http",
+            host="127.0.0.1",
+            port=8000
+        )
+
+    server_thread = threading.Thread(
+        target=run_server,
+        daemon=True
+    )
+
+    server_thread.start()
+
+    # Give server time to start
+    time.sleep(3)
+
+    return True
 
 
 # =========================================================
-# PAGE CONFIGURATION
+# MCP SERVER CONFIG
 # =========================================================
 
-st.set_page_config(
-    page_title="AI Wedding Planner",
-    page_icon="💍",
-    layout="wide"
-)
+SERVER = {
+
+    "wedding_planner": {
+
+        "url": "http://127.0.0.1:8000/mcp",
+
+        "transport": "streamable_http"
+
+    }
+
+}
 
 
 # =========================================================
-# CUSTOM CSS
+# LANGGRAPH STATE
+# =========================================================
+
+class AgentState(TypedDict):
+
+    messages: Annotated[
+        List,
+        add_messages
+    ]
+
+
+# =========================================================
+# CREATE LANGGRAPH AGENT
+# =========================================================
+
+@st.cache_resource
+def create_agent():
+
+    async def initialize():
+
+        # MCP client
+        client = MultiServerMCPClient(
+            SERVER
+        )
+
+        # Load MCP tools
+        tools = await client.get_tools()
+
+        # LLM
+        agent_llm = ChatOpenAI(
+            model="gpt-4o-mini",
+            temperature=0
+        )
+
+        # Bind MCP tools
+        llm_tools = agent_llm.bind_tools(
+            tools
+        )
+
+        # =============================================
+        # AGENT NODE
+        # =============================================
+
+        def call_agent(
+            state: AgentState
+        ):
+
+            result = llm_tools.invoke(
+                state["messages"]
+            )
+
+            return {
+                "messages": [result]
+            }
+
+        # =============================================
+        # GRAPH
+        # =============================================
+
+        graph = StateGraph(
+            AgentState
+        )
+
+        graph.add_node(
+            "agent",
+            call_agent
+        )
+
+        graph.add_node(
+            "tools",
+            ToolNode(tools)
+        )
+
+        graph.add_edge(
+            START,
+            "agent"
+        )
+
+        graph.add_conditional_edges(
+            "agent",
+            tools_condition
+        )
+
+        graph.add_edge(
+            "tools",
+            "agent"
+        )
+
+        return graph.compile()
+
+    return asyncio.run(
+        initialize()
+    )
+
+
+# =========================================================
+# SYSTEM PROMPT
+# =========================================================
+
+SYSTEM_PROMPT = """
+
+You are an AI Wedding Planning Agent.
+
+You have access to these MCP tools:
+
+1. wedding_requirements
+2. venue_search
+3. vendor_search
+4. budget_planner
+5. wedding_timeline
+6. final_wedding_plan
+
+
+FOLLOW THIS ORDER EXACTLY.
+
+STEP 1:
+
+Call wedding_requirements using
+the exact user query.
+
+
+STEP 2:
+
+Use the requirements returned by step 1.
+
+Call venue_search using:
+
+location
+guest_count
+budget
+
+
+STEP 3:
+
+Call vendor_search using the location.
+
+Search for:
+
+Photographer
+Decorator
+Makeup Artist
+Caterer
+Music / DJ
+
+
+STEP 4:
+
+Call budget_planner using:
+
+total budget
+guest count
+wedding style
+
+
+STEP 5:
+
+Call wedding_timeline using:
+
+wedding date
+wedding style
+
+
+STEP 6:
+
+Call final_wedding_plan.
+
+Pass the exact results returned
+by the previous tools.
+
+Do not skip steps.
+
+Do not invent tool inputs.
+
+Do not invent vendor information.
+
+Once final_wedding_plan returns,
+present its result as the final answer.
+
+"""
+
+
+# =========================================================
+# UI CSS
 # =========================================================
 
 st.markdown(
     """
     <style>
 
-    .main-title {
+    .title {
         text-align: center;
         font-size: 45px;
-        font-weight: bold;
+        font-weight: 700;
         margin-bottom: 5px;
     }
 
     .subtitle {
         text-align: center;
         font-size: 18px;
-        margin-bottom: 35px;
+        margin-bottom: 30px;
     }
 
-    .feature-card {
-        padding: 20px;
+    .feature {
+        padding: 15px;
         border-radius: 15px;
         text-align: center;
         border: 1px solid #eeeeee;
         background-color: #fff8fb;
-        height: 140px;
-    }
-
-    .feature-icon {
-        font-size: 35px;
-    }
-
-    .feature-title {
-        font-size: 18px;
-        font-weight: bold;
+        min-height: 120px;
     }
 
     </style>
@@ -703,7 +635,7 @@ st.markdown(
 # =========================================================
 
 st.markdown(
-    '<div class="main-title">💍 AI Wedding Planner</div>',
+    '<div class="title">💍 AI Wedding Planner</div>',
     unsafe_allow_html=True
 )
 
@@ -717,73 +649,73 @@ st.markdown(
 # FEATURES
 # =========================================================
 
-col1, col2, col3, col4, col5 = st.columns(5)
+c1, c2, c3, c4, c5 = st.columns(5)
 
 
-with col1:
+with c1:
 
     st.markdown(
         """
-        <div class="feature-card">
-            <div class="feature-icon">📋</div>
-            <div class="feature-title">Requirements</div>
-            <p>Understand your needs</p>
+        <div class="feature">
+        📋<br>
+        <b>Requirements</b><br>
+        <small>Understand your needs</small>
         </div>
         """,
         unsafe_allow_html=True
     )
 
 
-with col2:
+with c2:
 
     st.markdown(
         """
-        <div class="feature-card">
-            <div class="feature-icon">🏛️</div>
-            <div class="feature-title">Venues</div>
-            <p>Find wedding venues</p>
+        <div class="feature">
+        🏛️<br>
+        <b>Venues</b><br>
+        <small>Find suitable venues</small>
         </div>
         """,
         unsafe_allow_html=True
     )
 
 
-with col3:
+with c3:
 
     st.markdown(
         """
-        <div class="feature-card">
-            <div class="feature-icon">📸</div>
-            <div class="feature-title">Vendors</div>
-            <p>Find wedding vendors</p>
+        <div class="feature">
+        📸<br>
+        <b>Vendors</b><br>
+        <small>Find wedding vendors</small>
         </div>
         """,
         unsafe_allow_html=True
     )
 
 
-with col4:
+with c4:
 
     st.markdown(
         """
-        <div class="feature-card">
-            <div class="feature-icon">💰</div>
-            <div class="feature-title">Budget</div>
-            <p>Plan your budget</p>
+        <div class="feature">
+        💰<br>
+        <b>Budget</b><br>
+        <small>Plan your budget</small>
         </div>
         """,
         unsafe_allow_html=True
     )
 
 
-with col5:
+with c5:
 
     st.markdown(
         """
-        <div class="feature-card">
-            <div class="feature-icon">📅</div>
-            <div class="feature-title">Timeline</div>
-            <p>Organize preparation</p>
+        <div class="feature">
+        📅<br>
+        <b>Timeline</b><br>
+        <small>Organize preparation</small>
         </div>
         """,
         unsafe_allow_html=True
@@ -802,26 +734,19 @@ st.subheader("💐 Tell us about your wedding")
 
 query = st.text_area(
     "Wedding Requirements",
+
     placeholder="""
-Example:
-
 I am planning a traditional wedding in Hyderabad
-on December 20, 2026 for 300 guests.
+on November 26, 2026 for 300 guests.
 
-My budget is 15 lakhs.
+My budget is 50 lakhs.
 
-I prefer vegetarian food,
-an indoor venue and traditional decorations.
+I prefer vegetarian food and
+a traditional indoor venue.
 """,
+
     height=180
 )
-
-
-# =========================================================
-# API CONFIGURATION
-# =========================================================
-
-API_URL = "http://127.0.0.1:8001/plan"
 
 
 # =========================================================
@@ -841,86 +766,92 @@ if st.button(
 
     else:
 
-        with st.spinner(
-            "🤖 Creating your personalized wedding plan..."
-        ):
+        try:
 
-            try:
+            # =============================================
+            # START MCP SERVER
+            # =============================================
 
-                response = requests.post(
-                    API_URL,
-                    json={
-                        "query": query
-                    },
-                    timeout=300
+            with st.spinner(
+                "🔌 Starting MCP server..."
+            ):
+
+                start_mcp_server()
+
+
+            # =============================================
+            # LOAD LANGGRAPH AGENT
+            # =============================================
+
+            with st.spinner(
+                "🤖 Connecting to wedding planning agent..."
+            ):
+
+                agent = create_agent()
+
+
+            # =============================================
+            # RUN AGENT
+            # =============================================
+
+            messages = [
+
+                (
+                    "system",
+                    SYSTEM_PROMPT
+                ),
+
+                (
+                    "user",
+                    query
+                )
+
+            ]
+
+
+            with st.spinner(
+                "💍 Creating your personalized wedding plan..."
+            ):
+
+                result = asyncio.run(
+                    agent.ainvoke(
+                        {
+                            "messages": messages
+                        }
+                    )
                 )
 
 
-                if response.status_code == 200:
+            # =============================================
+            # FINAL RESULT
+            # =============================================
 
-                    data = response.json()
-
-                    plan = data["plan"]
-
-
-                    st.success(
-                        "🎉 Your wedding plan is ready!"
-                    )
+            final_message = result[
+                "messages"
+            ][-1]
 
 
-                    # =================================================
-                    # DISPLAY PLAN
-                    # =================================================
-
-                    st.markdown(
-                        "## 💍 Your Wedding Plan"
-                    )
-
-                    st.markdown(
-                        plan
-                    )
+            st.success(
+                "🎉 Your wedding plan is ready!"
+            )
 
 
-                else:
+            st.markdown(
+                "## 💐 Your Wedding Plan"
+            )
 
-                    try:
-
-                        error_message = response.json().get(
-                            "detail",
-                            "Unknown API error"
-                        )
-
-                    except Exception:
-
-                        error_message = response.text
+            st.markdown(
+                final_message.content
+            )
 
 
-                    st.error(
-                        f"❌ API Error: {error_message}"
-                    )
+        except Exception as e:
 
+            st.error(
+                f"❌ Application error: {str(e)}"
+            )
 
-            except requests.exceptions.ConnectionError:
-
-                st.error(
-                    "❌ Could not connect to FastAPI. "
-                    "Make sure client.py is running."
-                )
-
-
-            except requests.exceptions.Timeout:
-
-                st.error(
-                    "⏳ Request timed out. "
-                    "The AI agent is taking too long."
-                )
-
-
-            except Exception as e:
-
-                st.error(
-                    f"❌ Something went wrong: {str(e)}"
-                )
+            st.exception(e)
 
 
 # =========================================================
@@ -930,5 +861,5 @@ if st.button(
 st.divider()
 
 st.caption(
-    "AI Wedding Planner • FastAPI + LangGraph + MCP + Streamlit"
+    "AI Wedding Planner • MCP + LangGraph + Streamlit"
 )
